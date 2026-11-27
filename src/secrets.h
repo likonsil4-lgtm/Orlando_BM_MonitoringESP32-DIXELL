@@ -2,8 +2,8 @@
 #define SECRETS_H
 
 // Wi-Fi
-#define WIFI_SSID "E25RA"
-#define WIFI_PASSWORD "Era03072025+"
+#define WIFI_SSID "Orlando"
+#define WIFI_PASSWORD "74386194"
 
 // MQTT (HiveMQ Cloud)
 #define MQTT_HOST "b7c39db3cd51413696b0b4185988fef9.s1.eu.hivemq.cloud"
