@@ -1,4 +1,5 @@
-// Dixell XR60CX -> RS485 -> ESP32 -> MQTT. DX03 bench commissioning.
+// DX-FINAL-1: Dixell XR60CX -> XY485 -> ESP32 -> MQTT.
+// DX01..DX06 setpoint control, readback acknowledgement, password-protected LAN OTA.
 // Original BM bridge is not involved. Keep your existing secrets.h.
 #include <Arduino.h>
 #include <esp_system.h>
@@ -8,6 +9,8 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
+#include <ArduinoOTA.h>
+#include <esp_ota_ops.h>
 #include "secrets.h"
 
 #define ADDR_START 1
@@ -28,15 +31,23 @@
 #define COIL_BASE 512
 #define COIL_READ_COUNT 32
 #define COIL_ONOFF 513
-// Only DX03 is confirmed to be on the bench without outputs/sensors.
-// Disable BENCH_MODE before connecting it to a real refrigerator.
-static constexpr bool BENCH_MODE = true;
-static constexpr uint8_t BENCH_ADDR = 3;
+static constexpr char FW_VERSION[] = "DX-FINAL-1";
+// OTA: trusted LAN or VPN only. Do not expose port 3232 to the internet.
+// Save this password privately; keep it unchanged in subsequent firmware.
+#ifndef DIXELL_OTA_PASSWORD
+#define DIXELL_OTA_PASSWORD "d87790661732247da85f8683c0da114e"
+#endif
+static constexpr uint16_t OTA_PORT = 3232;
+static constexpr uint8_t SCAN_ADDR = 3;
 static constexpr bool MAP_VERIFIED = false;
-static constexpr int16_t BENCH_MIN_SP = -200; // -20.0 C
-static constexpr int16_t BENCH_MAX_SP = 100;  // 10.0 C
-static uint32_t commandToken = 0, tokenIssuedAt = 0;
-static bool commandPending = false;
+static constexpr int16_t MIN_SP = -200, MAX_SP = 100;
+// Every configured XR60CX address supports setpoint writes.
+static bool allowed(uint8_t addr) {
+  return addr >= ADDR_START && addr <= ADDR_END;
+}
+static uint32_t commandToken[ADDR_END + 1] = {}, tokenIssuedAt[ADDR_END + 1] = {};
+static bool commandPending = false, commandProcessing = false;
+static uint8_t pendingAddr = 0;
 static int16_t pendingRaw = 0;
 static uint32_t pendingToken = 0, pendingQueuedAt = 0;
 static bool scanActive = false;
@@ -49,6 +60,8 @@ HardwareSerial& rs485 = Serial2;
 uint8_t currentAddr = ADDR_START;
 uint32_t lastPollMs = 0, lastWifiAttempt = 0, lastMqttAttempt = 0;
 bool wifiAttempted = false, mqttAttempted = false;
+static bool otaStarted = false, otaUpdating = false;
+static bool otaSupported = false;
 
 static uint16_t modbusCrc(const uint8_t* buf, size_t len) {
   uint16_t crc = 0xFFFF;
@@ -146,7 +159,7 @@ static void formatValue(char* out, bool valid, int16_t value) {
 // Serial 's': take a read-only snapshot, four extra registers per round.
 // Each line includes the exact zero-based Modbus address and signed raw value.
 static void scanStep(uint8_t addr, bool coilsOk, uint32_t coils) {
-  if (!BENCH_MODE || !scanActive || addr != BENCH_ADDR || !mqtt.connected()) return;
+  if (!scanActive || addr != SCAN_ADDR || !mqtt.connected()) return;
   if (scanIndex == 0) {
     Serial.println("[SCAN] BEGIN DX03 (0100..010F, 0300..035F)");
     if (coilsOk) Serial.printf("[SCAN] coils 512..543 = 0x%08lX\n", (unsigned long)coils);
@@ -172,7 +185,7 @@ static void publishState(uint8_t addr) {
     int16_t ignored = 0;
     if (readRegister(addr, REG_PRESENCE, ignored) == -1) {
       Serial.printf("[MODBUS] DX%02u: OFFLINE\n", addr);
-      if (addr == BENCH_ADDR) commandToken = 0;
+      commandToken[addr] = 0;
       publishStatus(addr, false);
       return;
     }
@@ -181,7 +194,7 @@ static void publishState(uint8_t addr) {
   int16_t vals[5] = {};
   bool ok[5] = {};
   for (size_t i = 0; i < 5; ++i) {
-    ok[i] = readRegister(addr, registers[i], vals[i]) == 1;
+    ok[i] = readRegister(addr, registers[i], vals[i]) == 1 && vals[i] != INT16_MAX;
     if (!mqtt.connected()) return;
   }
   // Re-evaluate reachability after polling: do not send ONLINE from an old probe
@@ -190,7 +203,7 @@ static void publishState(uint8_t addr) {
     // A valid exception still proves Modbus communication, not sensor data.
     int16_t ignored = 0;
     if (readRegister(addr, REG_PRESENCE, ignored) == -1) {
-      if (addr == BENCH_ADDR) commandToken = 0;
+      commandToken[addr] = 0;
       publishStatus(addr, false);
       return;
     }
@@ -214,47 +227,49 @@ static void publishState(uint8_t addr) {
     snprintf(coilText, sizeof(coilText), "%lu", (unsigned long)coils);
   } else { strcpy(alarmText, "null"); strcpy(coilText, "null"); }
   const char* on = !coilsOk ? "null" : (coils & (1UL << (COIL_ONOFF-COIL_BASE))) ? "true" : "false";
-  const bool bench = BENCH_MODE && addr == BENCH_ADDR;
-  const bool control = bench && ok[4];
-  if (addr == BENCH_ADDR) {
-    if (!control) commandToken = 0;
-    else if (!commandPending && (!commandToken || millis() - tokenIssuedAt > 25000)) {
-      do { commandToken = esp_random(); } while (!commandToken);
-      tokenIssuedAt = millis();
-    }
+  const bool control = allowed(addr) && ok[4];
+  if (!control) commandToken[addr] = 0;
+  else if (!(commandPending && pendingAddr == addr) &&
+           (!commandToken[addr] || millis() - tokenIssuedAt[addr] > 25000)) {
+    do { commandToken[addr] = esp_random(); } while (!commandToken[addr]);
+    tokenIssuedAt[addr] = millis();
   }
   char payload[640];
   snprintf(payload, sizeof(payload),
     "{\"device\":\"DX%02u\",\"type\":\"dixell\",\"t1\":%s,\"t2\":%s,\"t3\":%s,\"t4\":%s,"
-    "\"sp\":%s,\"on\":%s,\"alm\":%s,\"coils\":%s,\"map_verified\":%s,\"bench_mode\":%s,\"setpoint_control\":%s,\"command_token\":%lu,\"uptime_ms\":%lu,\"rssi\":%d}",
+    "\"sp\":%s,\"on\":%s,\"alm\":%s,\"coils\":%s,\"map_verified\":%s,\"bench_mode\":false,\"fw\":\"%s\",\"setpoint_control\":%s,\"command_token\":%lu,\"uptime_ms\":%lu,\"rssi\":%d}",
     addr, text[0], text[1], text[2], text[3], text[4], on, alarmText, coilText,
-    MAP_VERIFIED ? "true" : "false", bench ? "true" : "false", control ? "true" : "false", control ? (unsigned long)commandToken : 0UL, (unsigned long)millis(), WiFi.RSSI());
+    MAP_VERIFIED ? "true" : "false", FW_VERSION, control ? "true" : "false", control ? (unsigned long)commandToken[addr] : 0UL, (unsigned long)millis(), WiFi.RSSI());
   const bool sent = mqtt.publish(topicFor(addr, "state").c_str(), payload, false);
   if (sent) publishStatus(addr, true);
-  Serial.printf("[MODBUS] DX%02u: ONLINE coils=%s P1=%s P2=%s SP=%s MQTT=%s\n", addr,
-                coilsOk ? "OK" : "N/A", text[0], text[1], text[4], sent ? "OK" : "FAIL");
-  if (bench) {
-    Serial.printf("[DX03 RAW] P1=%s P2=%s P3=%s P4=%s SP=%s ", text[0], text[1], text[2], text[3], text[4]);
+  Serial.printf("[MODBUS] DX%02u: ONLINE coils=%s P1=%s P2=%s SP=%s MQTT=%s control=%s\n", addr,
+                coilsOk ? "OK" : "N/A", text[0], text[1], text[4], sent ? "OK" : "FAIL", control ? "YES" : "NO");
+  if (addr == SCAN_ADDR && scanActive) {
+    Serial.printf("[DX%02u RAW] P1=%s P2=%s P3=%s P4=%s SP=%s ", addr, text[0], text[1], text[2], text[3], text[4]);
     if (coilsOk) Serial.printf("coils=0x%08lX\n", (unsigned long)coils);
     else Serial.println("coils=N/A");
   }
   scanStep(addr, coilsOk, coils);
 }
 
-static void publishAck(uint32_t token, bool ok, const char* reason, bool hasActual = false, int16_t actual = 0) {
+static void publishAck(uint8_t addr, uint32_t token, bool ok, const char* reason, bool hasActual = false, int16_t actual = 0) {
   char body[192], value[12];
   formatValue(value, hasActual, actual);
-  snprintf(body, sizeof(body), "{\"device\":\"DX03\",\"action\":\"setpoint\",\"token\":%lu,\"ok\":%s,\"reason\":\"%s\",\"raw\":%s}",
-    (unsigned long)token, ok ? "true" : "false", reason, value);
-  mqtt.publish(topicFor(BENCH_ADDR, "ack").c_str(), body, false);
-  Serial.printf("[SETPOINT] %s raw=%s token=%lu\n", reason, value, (unsigned long)token);
+  snprintf(body, sizeof(body), "{\"device\":\"DX%02u\",\"action\":\"setpoint\",\"token\":%lu,\"ok\":%s,\"reason\":\"%s\",\"raw\":%s}",
+    addr, (unsigned long)token, ok ? "true" : "false", reason, value);
+  mqtt.publish(topicFor(addr, "ack").c_str(), body, false);
+  Serial.printf("[SETPOINT] DX%02u %s raw=%s token=%lu\n", addr, reason, value, (unsigned long)token);
 }
 
 // No Modbus I/O inside MQTT callback: queue one validated command.
 // Exact wire format emitted by the Flutter client; no retained write is accepted
 // without the current short-lived, single-use token from a fresh state.
 static void onMqttMessage(char* topic, byte* payload, unsigned int length) {
-  if (!BENCH_MODE || topicFor(BENCH_ADDR, "cmd") != topic || length >= 100) return;
+  uint8_t addr = 0;
+  for (uint8_t a = ADDR_START; a <= ADDR_END; ++a) {
+    if (topicFor(a, "cmd") == topic) { addr = a; break; }
+  }
+  if (otaUpdating || !allowed(addr) || length >= 100) return;
   if (memchr(payload, 0, length)) return;
   char body[100]; memcpy(body, payload, length); body[length] = 0;
   const char* prefix = "{\"action\":\"setpoint\",\"raw\":";
@@ -269,32 +284,42 @@ static void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   errno = 0;
   const unsigned long token = strtoul(tokenStart, &end, 10);
   if (errno == ERANGE || strcmp(end, "}") != 0 || token == 0) return;
-  if (commandPending && token == pendingToken) return; // QoS duplicate while queued
-  if (commandPending || token != commandToken || millis() - tokenIssuedAt > 25000) return;
-  if (raw < BENCH_MIN_SP || raw > BENCH_MAX_SP) { publishAck(token, false, "out_of_bench_range"); return; }
-  commandToken = 0; // consume before any write
+  if ((commandPending || commandProcessing) && addr == pendingAddr && token == pendingToken) return;
+  if (token != commandToken[addr] || millis() - tokenIssuedAt[addr] > 25000) return;
+  if (commandPending || commandProcessing) { publishAck(addr, token, false, "busy"); commandToken[addr] = 0; return; }
+  if (raw < MIN_SP || raw > MAX_SP) { publishAck(addr, token, false, "out_of_range"); commandToken[addr] = 0; return; }
+  commandToken[addr] = 0; // consume before any write
+  pendingAddr = addr;
   pendingRaw = (int16_t)raw; pendingToken = (uint32_t)token; pendingQueuedAt = millis(); commandPending = true;
 }
 
 static void processCommand() {
   if (!commandPending) return;
   commandPending = false;
+  commandProcessing = true;
+  struct ProcessingGuard { ~ProcessingGuard() { commandProcessing = false; } } guard;
+  const uint8_t addr = pendingAddr;
   const uint32_t token = pendingToken;
   const int16_t raw = pendingRaw;
   if (!mqtt.connected()) return;
-  if (millis() - pendingQueuedAt > 10000) { publishAck(token, false, "expired_queue"); return; }
+  if (millis() - pendingQueuedAt > 10000) { publishAck(addr, token, false, "expired_queue"); return; }
   int16_t before = 0, actual = 0;
-  if (readRegister(BENCH_ADDR, REG_SETPOINT, before) != 1) {
-    publishAck(token, false, "no_read_before_write"); return;
+  if (readRegister(addr, REG_SETPOINT, before) != 1) {
+    publishAck(addr, token, false, "no_read_before_write"); return;
   }
   if (!mqtt.connected()) return;
+  if (before == raw) {
+    publishAck(addr, token, true, "verified", true, before);
+    publishState(addr);
+    return;
+  }
   uint8_t buf[8];
-  const int result = modbusRequest(BENCH_ADDR, 0x06, REG_SETPOINT, uint16_t(raw), buf, sizeof(buf));
-  const bool readOk = readRegister(BENCH_ADDR, REG_SETPOINT, actual) == 1;
+  const int result = modbusRequest(addr, 0x06, REG_SETPOINT, uint16_t(raw), buf, sizeof(buf));
+  const bool readOk = readRegister(addr, REG_SETPOINT, actual) == 1;
   const bool ok = result == 6 && readOk && actual == raw;
-  publishAck(token, ok, ok ? "verified" : (result != 6 ? "write_not_confirmed" : "readback_mismatch"), readOk, actual);
-  // Refresh DX03 state immediately; normal round-robin resumes afterwards.
-  publishState(BENCH_ADDR);
+  publishAck(addr, token, ok, ok ? "verified" : (result != 6 ? "write_not_confirmed" : "readback_mismatch"), readOk, actual);
+  // Refresh addressed device state immediately; normal round-robin resumes afterwards.
+  publishState(addr);
 }
 
 static bool ensureNetwork() {
@@ -314,11 +339,67 @@ static bool ensureNetwork() {
     Serial.printf("[MQTT] connect failed: %d\n", mqtt.state()); return false;
   }
   if (!mqtt.publish(BRIDGE_TOPIC, "{\"online\":true}", true)) { net.stop(); return false; }
-  commandToken = 0; commandPending = false;
-  mqtt.subscribe("dixell/DX03/cmd");
+  memset(commandToken, 0, sizeof(commandToken));
+  memset(tokenIssuedAt, 0, sizeof(tokenIssuedAt));
+  commandPending = false;
+  if (!mqtt.subscribe("dixell/+/cmd")) { net.stop(); return false; }
   Serial.println("[MQTT] connected");
   currentAddr = ADDR_START;
   return true;
+}
+
+// ArduinoOTA is provided by the ESP32 Arduino core. It is not a cloud OTA service.
+static void setupOta() {
+  otaSupported = esp_ota_get_next_update_partition(nullptr) != nullptr;
+  if (!otaSupported) {
+    Serial.println("[OTA] unavailable: no OTA app partition; USB still works");
+    return;
+  }
+  ArduinoOTA.setHostname("dixell-bridge");
+  ArduinoOTA.setPort(OTA_PORT);
+  ArduinoOTA.setPassword(DIXELL_OTA_PASSWORD);
+  ArduinoOTA.onStart([]() {
+    otaUpdating = true;
+    commandPending = false;
+    memset(commandToken, 0, sizeof(commandToken));
+    memset(tokenIssuedAt, 0, sizeof(tokenIssuedAt));
+    scanActive = false;
+    // Pause remote writes and publish OFFLINE before flashing.
+    if (mqtt.connected()) {
+      for (uint8_t a = ADDR_START; a <= ADDR_END; ++a) publishStatus(a, false);
+      mqtt.publish(BRIDGE_TOPIC, "{\"online\":false}", true);
+      mqtt.disconnect();
+    }
+    digitalWrite(PIN_DE, LOW);
+    Serial.println("[OTA] update started; Modbus polling paused");
+  });
+  ArduinoOTA.onEnd([]() {
+    Serial.println("[OTA] update finished; rebooting");
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("[OTA] error %u\n", unsigned(error));
+    if (otaUpdating) {
+      otaUpdating = false;
+      mqttAttempted = false;
+      currentAddr = ADDR_START;
+    }
+  });
+}
+
+static void serviceOta() {
+  if (!otaSupported) return;
+  if (WiFi.status() != WL_CONNECTED) {
+    if (otaStarted) { ArduinoOTA.end(); otaStarted = false; }
+    return;
+  }
+  if (!otaStarted) {
+    ArduinoOTA.begin();
+    otaStarted = true;
+    Serial.print("[OTA] LAN IP: ");
+    Serial.println(WiFi.localIP());
+    Serial.println("[OTA] port 3232; password in DIXELL_OTA_PASSWORD");
+  }
+  ArduinoOTA.handle();
 }
 
 void setup() {
@@ -332,12 +413,16 @@ void setup() {
   mqtt.setSocketTimeout(5);
   mqtt.setBufferSize(2048);
   mqtt.setCallback(onMqttMessage);
-  Serial.println("=== Dixell bridge: DX03 bench commissioning; s = read-only scan ===");
+  setupOta();
+  Serial.println("=== DX-FINAL-1 | DX01-DX06 | setpoint -20..+10 C ===");
+  Serial.println("[SCAN] s = read-only scan DX03");
 }
 void loop() {
+  serviceOta();
+  if (otaUpdating) { delay(10); return; }
   while (Serial.available()) {
     const int c = Serial.read();
-    if ((c == 's' || c == 'S') && BENCH_MODE && !scanActive) { scanIndex = 0; scanActive = true; Serial.println("[SCAN] queued"); }
+    if ((c == 's' || c == 'S') && !scanActive) { scanIndex = 0; scanActive = true; Serial.println("[SCAN] queued"); }
   }
   if (!ensureNetwork()) { delay(10); return; }
   processCommand();
