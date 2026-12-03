@@ -6,7 +6,7 @@
 #define WIFI_PASSWORD "74386194"
 
 // MQTT (HiveMQ Cloud)
-#define MQTT_HOST "b7c39db3cd51413696b0b4185988fef9.s1.eu.hivemq.cloud"
+#define MQTT_HOST "xd158166.aka.eu-central-1.emqxsl.com"
 #define MQTT_PORT 8883
 #define MQTT_USER "Orlando"
 #define MQTT_PASSWORD "146010qwW+"
